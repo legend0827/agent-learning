@@ -63,11 +63,13 @@ W6 你已经把「一次往返」的所有零件造完了：
 from __future__ import annotations
 
 import argparse
+import asyncio
 import copy
 import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -351,6 +353,64 @@ def safe_parse_args(raw: Any) -> tuple[dict | None, str | None]:
     return parsed, None
 
 
+def make_guarded_execute(tool_fn, state, *, timeout_s, deadline_ms, side_effect):
+    """把 W7 的 (name, args) -> str 包成「一条 call 走完三闸」。"""
+
+    def outcome(call):
+        # 同步工具在这里被兜住：异常不许穿透，转成四键结果
+        # elapsed_ms 不是装饰：退避层判预算时要用「这次跑了多久」，缺了会 TypeError
+        t0 = time.perf_counter()
+        try:
+            value = tool_fn(call["name"], call["arguments"])
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "value": None,
+                "error_type": type(exc).__name__,
+                "message": str(exc),
+                "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+            }
+        return {
+            "ok": True,
+            "value": value,
+            "error_type": None,
+            "message": "",
+            "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+        }
+
+    async def timed(call):
+        # 同步工具丢进线程：不塞线程池的话，阻塞调用会把事件循环一起卡死，
+        # X1 的 timeout 就永远等不到（它等的是协程让出控制权）
+        return await asyncio.to_thread(outcome, call)
+
+    def per_call(call):
+        # X1 是 async 的，per_call 是同步入口 → 用 asyncio.run 起一次事件循环
+        from w8_timeout_skeleton import call_with_timeout
+
+        r = asyncio.run(call_with_timeout(timed, call, timeout_s))
+        if r["timed_out"]:
+            # 被 X1 掐断：统一报 timeout，与工具自己抛的 TimeoutError 区分开
+            return {
+                "ok": False,
+                "value": None,
+                "error_type": "timeout",
+                "message": r["error_message"],
+                "elapsed_ms": r["elapsed_ms"],
+            }
+        if not r["ok"]:
+            return {
+                "ok": False,
+                "value": None,
+                "error_type": r["error_type"],
+                "message": r["error_message"],
+                "elapsed_ms": r["elapsed_ms"],
+            }
+        # 成功：X1 的 result 就是 timed 的返回值，即 outcome 的四键
+        return r["result"]
+
+    return per_call
+
+
 # ===============================================================
 # L1 · classify_turn
 # ===============================================================
@@ -418,6 +478,7 @@ def run_one_turn(
     turn: int,
     tools_tokens: int = TOOLS_TOKENS,
     on_tool_error: Callable[[dict, str, str], str] | None = None,
+    guarded_execute: Callable[[dict], dict] | None = None,
 ) -> dict:
     """跑一轮：调模型 → 原样记下 assistant → 执行它要的每个工具 → 拼 tool 消息。
 
@@ -484,7 +545,14 @@ def run_one_turn(
             else:
                 executed += 1
                 try:
-                    content = execute(name, args)
+                    if guarded_execute is None:
+                        content = execute(name, args)
+                    else:
+                        # 三闸返回的是 {"ok","content","attempts","final_kind","state",...}
+                        # 直接取 content，不要再拼错误文本（那一层已经拼好了）
+                        content = guarded_execute(
+                            {"id": call_id, "name": name, "arguments": args}
+                        )["content"]
                 except Exception as exc:  # noqa: BLE001
                     if on_tool_error is None:
                         content = f"工具执行失败（{name}）：{type(exc).__name__}: {exc}"
@@ -592,6 +660,25 @@ def run_loop(
             "error": error,
         }
 
+    per_call = make_guarded_execute(
+        execute, None, timeout_s=5.0, deadline_ms=60_000, side_effect="readonly"
+    )
+    box = {"state": {"streaks": {}, "opened": {}}}  # 一局一份，存内存
+
+    def guarded_execute(call: dict) -> dict:
+        from w8_breaker_skeleton import execute_guarded  # 局部 import
+
+        g = execute_guarded(
+            box["state"],
+            call,
+            per_call,
+            deadline_ms=60_000,
+            side_effect="write" if call["name"] == "write_file" else "readonly",
+            now_ms=int(time.monotonic() * 1000),
+        )
+        box["state"] = g["state"]  # ← 这行漏了，熔断永远不生效
+        return g
+
     for turn in range(1, max_turns + 1):
         turns = turn
         try:
@@ -601,6 +688,7 @@ def run_loop(
                 execute=execute,
                 turn=turn,
                 on_tool_error=on_tool_error,
+                guarded_execute=guarded_execute,
             )
         except ProtocolError as exc:
             return _result("model_error", error=f"[protocol] {exc}", retryable=False)

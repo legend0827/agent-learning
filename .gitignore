@@ -9,3 +9,6 @@ wheels/
 # Virtual environments
 .venv
 .env
+
+# 本地备份
+*.bak
