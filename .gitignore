@@ -12,3 +12,7 @@ wheels/
 
 # 本地备份
 *.bak
+
+# 项目 1 的外置工具结果（跑出来就清，别提交）
+data/p1_spill*/
+data/p1_notes/

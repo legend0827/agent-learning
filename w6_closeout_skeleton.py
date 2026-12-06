@@ -241,19 +241,31 @@ def render_transcript(messages: list[dict]) -> list[dict]:
     """
     records: list[dict] = []
     for i, m in enumerate(messages, 1):
+        # 为什么先 str()：坏样本里 role 可能缺失或不是字符串，
+        # 后面要拿它做 AUTHOR 的 key，不先归一化就会 TypeError / KeyError。
         role = str(m.get("role") or "")
-        # 正文段：content 原样保留（含换行），空/None 用非空占位符
+
+        # 【结构上的决定】正文段与元数据段分开拼，最后才 join。
+        # 如果直接 json.dumps(整条 message)，arguments 里的引号会被【二次转义】，
+        # body 里就搜不到原文 —— 而排障要的恰恰是转义【前】的原文。
+        # 正文段：content 原样保留（含真换行），空/None 用非空占位符
         parts: list[str] = []
         content = m.get("content")
         if isinstance(content, str):
+            # 为什么区分「空串/全空白」和 None：两者语义不同（模型说了空话 vs
+            # 没说话），占位符分开写，复盘时一眼能分辨；但都必须非空 ——
+            # 空 body 在 transcript 里和「这条消息不存在」长得一样，对账会漏。
             parts.append(content if content.strip() else "（空）")
         elif content is None:
             parts.append("（None）")
         else:
-            # 非字符串 content（少见）：序列化而不是 str()，避免丢掉结构
+            # 非字符串 content（多模态数组等少见形状）：只序列化【这一段】，
+            # 不碰整条 message，所以不会牵连 tool_calls.arguments 被转义。
             parts.append(json.dumps(content, ensure_ascii=False))
 
-        # 元数据段：tool_calls 的 id / name / arguments 原文逐一打印
+        # 元数据段：tool_calls 的 id / name / arguments 原文逐一打印。
+        # 为什么逐条而不是打整个数组：arguments 必须【原样】出现在 body 里，
+        # 模型 JSON 被 max_tokens 截成 '{"path": ' 半截时，这就是铁证。
         for call in m.get("tool_calls") or []:
             fn = call.get("function") or {}
             parts.append(
@@ -263,18 +275,28 @@ def render_transcript(messages: list[dict]) -> list[dict]:
 
         tool_call_id = m.get("tool_call_id")
         if role == "tool":
+            # 为什么 body 里还要再写一遍 id：记录字段是给机器对账用的，
+            # body 是给人离线复盘用的 —— 两个读者都要能靠 id 挂上号，
+            # 而不是「第 4 条大概对应第 3 条里的第一个调用」。
             parts.append(f"[tool_call_id] {tool_call_id}")
 
         records.append(
             {
+                # index 从 1 开始：人念「第 3 条」不会先减一，排障沟通少一次换算。
                 "index": i,
                 "role": role,
+                # author 复用模块级 AUTHOR，不另立一套：
+                # 「谁写的」这条链路上只该有一处定义，改了不会两边打架。
                 "author": AUTHOR.get(role, role),
+                # 用真换行 join：多行 content 在终端里【真的】换行，
+                # 而不是被 replace 成 " / " 压平 —— 那是演示口径，不是排障口径。
                 "body": "\n".join(parts),
                 # 只有 tool 消息带 id，其余一律 None（对账只认 id，不认第几条）
                 "tool_call_id": tool_call_id if role == "tool" else None,
             }
         )
+    # 全程只读 messages：新建 records、从不写回 m，
+    # 所以「不许修改入参」是结构保证的，不靠 deepcopy 兜底。
     return records
 
 
@@ -323,24 +345,42 @@ def describe_chain(messages: list[dict]) -> list[dict]:
     known_ids: set[str] = set()
 
     for i, m in enumerate(messages, 1):
+        # 为什么按 role 分派、不写一个万能判断：
+        # kind 的判据【本身】就随 role 变（assistant 看 tool_calls，
+        # tool 看 id 能不能对上），合成一个表达式反而会把「有没有说话」
+        # 误当成判据 —— 那正是易错点 1 的坑。
         role = str(m.get("role") or "")
         if role == "system":
+            # purpose 说「为什么必须存在」而不是复述 kind：
+            # 这条的价值在「每轮重发」这个计费/行为事实，不在它叫 system。
             kind, purpose = "rule", "给出本轮任务与硬规则，每次请求都要原样重发一遍"
         elif role == "user":
             kind, purpose = "ask", "用户提出本轮要解决的问题，是整条链的起点"
         elif role == "assistant":
+            # 【易错点 1 的正解】判据是 calls 有没有，而不是 content 有没有。
+            # 真实模型经常「我先读一下这个文件」+ tool_calls 一起返回，
+            # 按 content 判就会把它标成 answer，链路读起来就少了一次下单。
             calls = m.get("tool_calls") or []
             if calls:
                 kind = "order"
                 names = "、".join(
                     str((c.get("function") or {}).get("name")) for c in calls
                 )
+                # purpose 里带上张数和工具名：讲链路时要能一口报出
+                # 「模型下了两张单：read_file 和 search_docs」，
+                # 并强调「它一行代码都没执行」—— 这是 order 与 result 的分界。
                 purpose = f"模型下 {len(calls)} 张单（{names}），它自己一行代码都没执行"
+                # 每遇到一次下单就【整体替换】known_ids（不是 update）：
+                # tool 消息只对「离它最近的那次下单」负责，
+                # 留着更早轮次的 id 会让一条真正错位的消息被误判成正常。
                 known_ids = {str(c.get("id")) for c in calls}
             else:
                 kind = "answer"
                 purpose = "模型基于 tool 结果给出最终回答，本轮对话到此结束"
         elif role == "tool":
+            # 【易错点 3】kind 仍然标 result —— 它的身份没变，
+            # 变的是「健康状态」，所以异常写在 purpose 里而不是新造一个 kind：
+            # KINDS 只有五个值，越界取值会直接把检查器打挂。
             kind = "result"
             cid = str(m.get("tool_call_id"))
             if cid in known_ids:
@@ -348,13 +388,18 @@ def describe_chain(messages: list[dict]) -> list[dict]:
                     f"你的代码执行完把结果塞回（{cid}），模型靠它才看得见工具干了什么"
                 )
             else:
+                # 坏链要在【这一行】就标出来：孤儿 id 真发出去是 400，
+                # 等到报错再回头数「第几条对不上」成本高一个量级。
                 purpose = (
                     f"孤儿 tool 消息：id {cid} 在上一条 assistant 的 tool_calls 里找不到，"
                     "对不上号，服务端会直接 400"
                 )
         else:
+            # 未知 role 不抛异常：transcript 的职责是【把真相摊开给人看】，
+            # 遇到没见过的东西就崩，等于在最需要它的时候罢工。
             kind, purpose = "ask", f"未知 role={role}，按外部输入处理，需人工确认来源"
         chain.append({"index": i, "kind": kind, "purpose": purpose})
+    # 空 messages 自然走到这里返回 []：不特判、不返回 None（易错点 2）。
     return chain
 
 
@@ -397,6 +442,10 @@ def build_ledger(usage_log: list[dict]) -> dict:
         · `cheapest_fix` 只查是否提到「轮 / 重发 / 固定 / 压缩」之一，
           语义对不对靠 R3 验收。别写「多调用就用并行」—— 并行不减少请求数。
     """
+    # 为什么空账本要【单独短路】而不是让公式自然算出 0：
+    # growth_x = last_in / first_in 在空表上是 0/0，会直接 ZeroDivisionError；
+    # 而语义上「没有增长」应等于 1.0（倍数的中性元），不是 0.0 ——
+    # 0.0 会被下游读成「输入缩水到零」，那是假消息。
     if not usage_log:
         return {
             "requests": 0,
@@ -410,22 +459,39 @@ def build_ledger(usage_log: list[dict]) -> dict:
             "cheapest_fix": "先跑一轮再说：没有请求，账本上没有任何可省的东西",
         }
 
+    # 为什么用 int(x.get(...)) 而不是 x[...]：
+    # usage 来自外部（真实接口 / 手写示意值），缺字段不该让【账本】崩 ——
+    # 账本崩了等于这一轮的钱没人记，比记成 0 更糟。
     total_in = sum(int(x.get("in", 0)) for x in usage_log)
     total_out = sum(int(x.get("out", 0)) for x in usage_log)
+    # first/last 取【请求顺序】的首尾，不是 min/max：
+    # growth_x 要讲的是「历史越滚越大」这个趋势，极值会把它抹平。
     first_in = int(usage_log[0].get("in", 0))
     last_in = int(usage_log[-1].get("in", 0))
+    # 固定成本单列一项：它是【每轮重发】的，请求数一多就线性放大，
+    # 混进 total_in 里就看不出「哪一笔是白花的」。
     fixed_repeat = sum(int(x.get("tools_tokens", 0)) for x in usage_log)
+    # in/out 单价分开乘，别合并成一个价：输出单价是输入的 4 倍，
+    # 合并后「少说两句」和「少发一轮」哪个更省就永远算不出来。
     cost = total_in / 1e6 * PRICE_IN_PER_M + total_out / 1e6 * PRICE_OUT_PER_M
 
     return {
+        # requests 记的是【请求数】不是轮数：一次 tool 往返是两次请求，
+        # 报「1 轮」会把成本口径整体腰斩。
         "requests": len(usage_log),
         "total_in": total_in,
         "total_out": total_out,
+        # 6 位小数：单次链路是 ¥0.000x 量级，取 2 位会显示成 ¥0.00，
+        # 而「成本恒为 0」正是最难发现的那类静默错误。
         "cost": round(cost, 6),
         "first_in": first_in,
         "last_in": last_in,
+        # 除零保护同样给 1.0：某些模型/网关会返回 in=0，
+        # 这里崩掉会让整份账本作废，不值。
         "growth_x": round(last_in / first_in, 2) if first_in else 1.0,
         "fixed_repeat": fixed_repeat,
+        # 结论必须落在「少一轮 / 少重发固定成本 / 压缩」上：
+        # 并行只压缩墙钟时间，请求数与输入 token 一个都不少 —— 省不了钱。
         "cheapest_fix": (
             f"少一轮请求最省：tools schema 固定 {fixed_repeat} token 被重发 "
             f"{len(usage_log)} 遍，且历史每轮整段重发（输入已涨到 {last_in}）；"
