@@ -91,10 +91,14 @@ RESERVE_TOKENS = 2_000
 MAX_FILE_CHARS = 20_000
 
 #: 工具结果超过这么多字符就外置（走 T2）
-TOOL_RESULT_CHARS = TOOL_RESULT_LIMIT
+#: W10 调过：server 的 search 现在会给 read_hint（start_line + max_lines=30），
+#: 模型常顺着 hint 读 60–80 行（约 3700 字符）。原来 2000 的阈值会把表格切在
+#: 预览之外 —— 它读到了答案所在段，却只看见标题和表头。8000 约等于 200 行，
+#: 正好覆盖 read_note 的默认范围，小文件可以整篇读完不外置。
+TOOL_RESULT_CHARS = 8_000
 
 #: 一局最多几次请求（数请求，不数工具）
-MAX_TURNS = 8
+MAX_TURNS = 12
 
 #: 保最近几轮原文（喂给 compose_context）
 KEEP_RECENT = 3
@@ -856,6 +860,7 @@ def run_session(
     threshold_chars: int = TOOL_RESULT_CHARS,
     out_dir: Path = EXTERNAL_DIR,
     keep_recent: int = KEEP_RECENT,
+    executor: Callable[[str, dict], str] | None = None,
 ) -> dict:
     """TODO P3：跑一局，返回固定九个键。
 
@@ -908,7 +913,12 @@ def run_session(
            ledger["requests"] == turns
         8. citations：用已给好的 find_citations(answer, [n["rel"] for n in notes])，别手写 split
         9. task_ok = answer 非空 且 citations 非空 且【每一个 citation 都真实存在于 notes】
-           —— 少这一条，模型编一个不存在的路径也会被判成功，那正是 v0.1 最该拦的失败
+           且【每一个 citation 都真的读过】（audit_grounding 的 ungrounded 为空）
+           —— 少第二项，模型编一个不存在的路径也会被判成功，那正是 v0.1 最该拦的失败；
+              少第四项，模型「搜到过名字、没打开正文」也会被判成功。
+              「存在」≠「有据」（W9 Q21）：索引里确有这篇，不等于这一局读过它。
+              前三项 v0.1 第一天就写了；第四项是接 audit_grounding 时补的
+              （`text_results_ok=True` 让它认得出 MCP 回的是纯文本，不是坏 JSON）。
        10. 纯函数：不许改入参 notes / history（compose_context 里面已经深拷贝，但你的拼接也得拷）
 
     成本提醒：一局（8 轮上限）约 ¥0.008–0.02；`--limit 5` 约 ¥0.03；30 轮约 ¥0.15–0.30。
@@ -1013,8 +1023,9 @@ def run_session(
                 # 坏参数也要「给结果」：没有对应 tool 消息，下一次请求直接 400
                 content = json.dumps({"ok": False, "error": err}, ensure_ascii=False)
             else:
+                run_tool = executor or (lambda n, a: execute_note_tool(n, a, root))
                 try:
-                    content = execute_note_tool(name, args or {}, root)
+                    content = run_tool(name, args or {})
                 except Exception as exc:  # noqa: BLE001  工具炸了也是一条结果，不是终止
                     content = json.dumps(
                         {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
@@ -1063,8 +1074,23 @@ def run_session(
     # ---- 四、判分（契约 8、9）----
     citations = find_citations(answer, known)
     known_set = set(known)
+    # 两把尺子各管一半：known_set 判「引用存在」，audit_grounding 判「引用有据」。
+    # 少了后半条，「只搜不读」也能交出一份引用全真的答案 —— 昨天那 4 局就是这种形态。
+    # 延迟导入：w9_closeout_skeleton 反过来 import 了本模块的 BUDGET_TOKENS 等常量，
+    # 顶层互导会成环（ImportError: partially initialized module）。
+    # 放这里调用时 p1_v01 已加载完，环就不成立了。
+    from w9_closeout_skeleton import audit_grounding
+
+    # text_results_ok=True：接了 MCP 之后，read_note 回的是带行号的纯文本，
+    # 不是本地分发器那种 JSON。判据要跟着分发方式变 —— 否则「读过」永远是空，
+    # task_ok 会把每一局都判成「引用无据」（W10 里程碑那局就是这么红的）。
+    grounding = audit_grounding(messages, citations, text_results_ok=True)
+    ungrounded = grounding.get("ungrounded") or []
     task_ok = (
-        bool(answer) and bool(citations) and all(c in known_set for c in citations)
+        bool(answer)
+        and bool(citations)
+        and all(c in known_set for c in citations)
+        and not ungrounded
     )
 
     return {
@@ -1710,6 +1736,10 @@ def _check_p4() -> None:
 
     clean_script = [
         make_reply(tool_calls=[tc("c1", "search_notes", {"pattern": "余弦"})]),
+        # 这组是「干净样本」：搜过、读过、答对、没打转。
+        # 原来只有搜索，接上「引用必须有据」之后它本身就是「只搜不读」，
+        # 判 early_stop 是对的 —— 所以补一次 read_note，让它回到「干净」的定义里。
+        make_reply(tool_calls=[tc("c2", "read_note", {"rel": "02-向量检索.md"})]),
         make_reply(
             content="按 02-向量检索.md：靠余弦相似度找最近邻。",
             usage={"in": 700, "out": 40},
@@ -1770,7 +1800,7 @@ def _run_checks() -> int:
     if passed != total:
         print("自检不全绿不等于失败 —— 但今天的目标是 3/4（P1–P3），P4 是加分")
     else:
-        print("自检全绿不等于学会 —— 文末 Q16–Q18 能答出来才算（--questions）")
+        print("自检全绿不等于学会 —— 文末 Q16–Q20 能答出来才算（--questions）")
     return passed
 
 
@@ -2028,7 +2058,7 @@ def _run_real(limit: int, corpus: Path) -> None:
             # max_turns=3 装不下 system 要求的最短流程（搜 → 读 → 答，正好 3 次请求），
             # 只要模型多搜一次就没余额，5 轮实测全部死在 max_turns、read_note 一次没调。
             # 5 才留出「重搜一次」的余量。
-            max_turns=5,
+            max_turns=MAX_TURNS,
         )
         history = result["messages"]
         req_in = result["ledger"]["in"]
@@ -2207,7 +2237,111 @@ Q18 · 30 轮真跑跑完，你打算报哪几个数？
            两者都绿才叫「可复制的成功」，只报曲线漂亮 = 养了个靠蒙的 Agent。
 
 
-回答写在哪里：就写在本文件 Q16–Q18 各自的「答：」后面（12-05 起的新约定：有骨架的日子，题目与答案都在骨架里；md 只留题目）。
+Q19 · 12-12 里程碑那局跑完，你手上有这四格：
+      turns=6｜stop_reason="stop"｜task_ok=False｜citations=[]，历史峰值 51000 / usable 62000。
+      请回答：
+      ① 哪条腿断了？证据只用哪两格就够 —— 另外两格为什么反驳不了它？
+      ② 「峰值 51000 < 62000」只证明了一件事，它证明不了什么？
+      ③ 换成 turns=12｜stop_reason="max_turns"｜task_ok=True，这局算「10 步不崩」吗？
+         「崩了」和「没走到 10 步」是同一件事还是两件，说清判据。
+      （提示：§22 7.1 的四格判读表、7.2 的三种口径）
+
+      答：
+        ① 断的是「任务走完」这条腿，窗口那条腿是好的。
+           证据只用两格就够：stop_reason="stop" + task_ok=False（citations=[] 是它的
+           成因）。第 9 条契约是 answer 非空 且 citations 非空 且每个 citation 都在
+           known 集合里 —— citations=[] 直接让第二项为假，所以 task_ok=False 不是
+           第二个独立信号，它是 citations 空集的机械结果，读表时只算一条信息。
+           判读表第三行「6 轮 / stop / task_ok=False / 峰值 49000 → 走完了但答错」，
+           下一步查 citations 与判定器（W9「存在≠有据」），不是查循环。
+           另外两格为什么反驳不了它：
+           · turns=6 —— 只说明它是自己收敛的（6 < cap 12，不是被掐断的），
+             它对「答得对不对」一个字都没说；答错也可以只走 6 轮。
+           · 峰值 51000 / usable 62000 —— 那是另一条腿的读数，两件事两个字段，
+             不能压成一个 status（§7.1 第一句）。窗口宽裕不能给引用真实性背书：
+             51000 个 token 里装着的全是没被引用的正文也一样 task_ok=False。
+
+        ② 它只证明了一件事：这局没有「发出去就必吃 400」的请求，即窗口腿没断。
+           它证明不了的至少有四样：
+           · 任务走完没有 —— 峰值与 citations 无任何关系，本题就是反例
+             （51000 < 62000 且 stop，照样 task_ok=False）。
+           · 51000 是怎么来的 —— 要看 context_events：若每轮都有 externalize、
+             trim 的 trimmed_turns 一路涨，这 51000 是裁剪硬撑出来的，
+             读进来的正文正在被丢掉（§18.7 静默截断 / lost in the middle，曲线上看不见）。
+           · 下一局还成不成立 —— 峰值由「开局 1630 + 每轮净增」决定，不由第几轮决定；
+             read_note 一篇 3 万字符 ≈ 9000 token，一轮就顶掉 34 轮问答的量，
+             51000 离 62000 只剩 11000，一次突增就翻。
+           · 引用对不对、有没有编 —— 那是 citations / audit_grounding 的活。
+
+        ③ 不算。而且要先拆开：「崩了」和「没走到 10 步」是两件事，判据在不同字段。
+           · 「崩了」的判据（窗口腿）：stop_reason ∈ {context_overflow, truncated,
+             model_error}，或历史峰值 > usable 62000。"max_turns" 不在这个集合里 ——
+             它不是崩，是被 cap 掐断。所以这局窗口腿没断（无 context_overflow），
+             任务腿也没断（task_ok=True）。
+           · 「没走到 10 步」的判据（三种口径，§7.2）：允许 = cap，我把它从 8 改成 12，
+             是唯一能直接改的数；发生 = 实际 turns，这里 turns=12 == MAX_TURNS，撞 cap，
+             说明它是被掐断的、不是自己收敛的；够长 = 没有客观阈值，取决于任务。
+             只有「发生」这一格撞了上限，所以既不能说崩，也不能说达成。
+           · 结论口径：如实写「12 轮撞 cap、答对了，但没证明收敛」。撞 cap 还答对，
+             正是 W8 ⑥ 那条低效判据的入口 —— 产物对了、成本上去了（8 轮累计输入 28R，
+             12 轮 66R，约 2.4 倍），轨迹上却看不出错。该查工具返回与描述（W6 描述工程），
+             不是把 cap 再加到 16。
+           · 反过来，判读表第一行那型（6 轮 / stop / task_ok=True / 峰值 49000）才叫
+             「10 步不崩」达成：模型自己想停、引用都对，不需要凑满 10 次请求。
+
+
+Q20 · 你把 MCP server 接进 p1_v01：改了 run_session 的两行，--wire 变绿，
+      一局跑通、工具确实是从 server 的 tools/list 来的。
+      请回答：
+      ① 为什么这仍然不能算「接线成功」？要补哪两条证据（说字段名）？
+      ② 如果一局跑通、但 p1 的某条旧断言红了，第一反应是回滚接线还是改断言？
+         判据是什么？
+      ③ executor 只允许替换「分发」那一步 —— 九个键里，哪一个最容易在接线时被
+         悄悄改掉（说清它的计数点为什么跟着分发器走）？它改掉以后，谁最先发现
+         （不是检查器）？
+      （提示：§22 7.3 的两张表）
+
+      答：
+        ① 因为「一局跑通 + 工具来自 tools/list」只覆盖了 §7.3 三条证据里的第 2 条，
+           而接线最容易的错法不是「接不上」，是「接上了顺手改了形状」—— 新功能能跑、
+           旧检查器红一半，你先看到的却是「跑通了」。要补的两条：
+           · 证据 1：p1_v01.py 无参自检仍 4/4（`python p1_v01.py` 的计数）。
+             --wire 里那段 redirect_stdout 跑 _run_checks 就是在断这个数，
+             但必须自己无参再跑一次确认，它证明「接线没动循环」。
+           · 证据 3：一局的九个键齐（answer / citations / messages / turns / tool_calls /
+             ledger{requests,in,out} / context_events / stop_reason / task_ok，
+             一个不少、名字没改），且 ledger.requests == turns。
+           第 3 条是「账平 ≠ 账对」：两个数相等只证明前后一致，不证明数的是对的；
+           真要验对不对，得拿外部基准对齐 —— 把 turns 跟 messages 里 role="assistant"
+           的条数比一次。
+
+        ② 第一反应是回滚接线，不是改断言。判据是「红的那条断言测的是不是契约」：
+           · run_session docstring 那十条契约里写着的（九个键不能少不能改名、turns 数请求
+             不数工具、每条 tool_call 必须原样回一条 tool 消息、stop_reason 只许六个值、
+             ledger.requests == turns、纯函数不改入参）—— 这些是接线「不许换」那一列，
+             红了就是接线越界，回滚。
+           · 只有当那条断言把「本地分发器」的实现细节当成了契约（例如断言工具结果必须
+             带本地 execute_note_tool 才有的某个字段/文案，而契约里根本没写），
+             才轮到改断言；且要写清理由，并把它和 §7.3 那张「可以换 / 不许换」表对齐。
+           顺序也不能反：先 git diff 看接线那两行有没有多改（我只该动签名加
+           `executor: Callable[[str, dict], str] | None = None` 和调用点
+           `run_tool = executor or (lambda n, a: execute_note_tool(n, a, root))`），
+           diff 里出现第三处改动，就不用再判了，直接回滚。
+
+        ③ tool_calls。计数点是 p1_v01.py:1064 那句 `n_tool_calls += 1`，它写在我替换掉的
+           那个 for 循环体里 —— 它数的不是「模型要了几次工具」，而是「我这台分发器执行了几次」。
+           所以分发器一换成 server，若把整块（含计数）搬进 executor / server 侧，
+           p1 循环里的 n_tool_calls 就永远停在 0：功能照样跑通，键也还在，只是值悄悄变了。
+           这就是 §7.3 那句「换分发器就得把计数点一起挪」。
+           连带影响 turns / ledger.requests：它俩在 p1_v01.py:974-975 发请求前 +1 并同步，
+           口径仍是「数请求」；一旦有人为了「让 tool_calls 看起来对」把它改成数请求或数消息，
+           ledger.requests == turns 这条对账也跟着废。
+           最先发现的不是检查器（--wire 只断 calls 非空，自检 4/4 走的是本地分发器，
+           两边都碰不到这条），最先发现的是记账表：ledger 那栏会打出「requests=6、
+           tool_calls=0」，而轨迹里明明有 6 条 tool 消息；拿它跟账单对齐时，
+           一轮带工具的请求被记成不带工具的请求，成本口径立刻对不上 —— 账不平先于断言红。
+
+回答写在哪里：就写在本文件 Q16–Q20 各自的「答：」后面（12-05 起的新约定：有骨架的日子，题目与答案都在骨架里；md 只留题目）。
 """
 
 

@@ -623,7 +623,12 @@ def attribute(runs: list[dict]) -> dict:
 # ===============================================================
 
 
-def audit_grounding(messages: list[dict], citations: list[str]) -> dict:
+def audit_grounding(
+    messages: list[dict],
+    citations: list[str],
+    *,
+    text_results_ok: bool = False,
+) -> dict:
     """TODO C2：这条答复的引用，是「读过」还是「只见过名字」。
 
     返回 {"grounded": [...], "ungrounded": [...], "read_rels": [...], "reads": int}
@@ -692,10 +697,27 @@ def audit_grounding(messages: list[dict], citations: list[str]) -> dict:
         # search_notes 的结果里也有 rel，但那是【命中】不是【读过】—— 昨天就死在这。
         if name != "read_note":
             continue
+        raw = message.get("content") or ""
+        # 外置：工具调用成功，只是结果太大被搬到磁盘，content 换成一行纯文本引用。
+        # 它不是 JSON，但也不能算「没读到」—— 证据在调用参数里（rel 是请求时给的），
+        # 而且外置只会在【成功】结果上发生。P3 那个用例就是被这条挡住的任务。
+        if isinstance(raw, str) and raw.startswith("【工具结果已外置】"):
+            rel = args.get("rel")
+            if isinstance(rel, str) and rel:
+                read_rels.append(rel)
+            continue
         try:
-            payload = json.loads(message.get("content") or "")
+            payload = json.loads(raw)
         except (ValueError, TypeError):
-            continue  # 坏 JSON = 没读到，不抛（契约 3）
+            # MCP 的 read_note 返回的是【带行号的纯文本】，不是 JSON。
+            # 那不是坏数据，是另一种合法结果形状（W10 接线后才会遇到）。
+            # text_results_ok=True 时按「读到」记；rel 仍取请求参数里的那个。
+            # 默认 False：W9 的本地分发器只回 JSON，坏 JSON 继续按契约 3 当没读到。
+            if text_results_ok:
+                rel = args.get("rel")
+                if isinstance(rel, str) and rel:
+                    read_rels.append(rel)
+            continue  # 坏了就是没读到，不抛（契约 3）
         if not isinstance(payload, dict):
             continue
         # 必须显式看 ok：_read_fail 也【回显了 rel】，
