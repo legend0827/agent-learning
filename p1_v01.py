@@ -853,6 +853,7 @@ def run_session(
     model: Callable[[list[dict]], dict],
     notes: list[dict],
     history: list[dict] | None = None,
+    system: str | None = None,
     corpus_root: Path | None = None,
     budget_tokens: int = BUDGET_TOKENS,
     reserve_tokens: int = RESERVE_TOKENS,
@@ -933,6 +934,10 @@ def run_session(
         budget_tokens=budget_tokens,
         reserve_tokens=reserve_tokens,
     )
+    if system is not None:
+        # 换在拼 history 之前：history 分支复制的是 planned["messages"][0]，
+        # 拼完再换的话换不到那份副本，旧 SYSTEM_P1 还顶在第一位。
+        planned["messages"][0]["content"] = system
     if history:
         # 丢掉历史里的 system：规则只能有一套，旧 system 顶在前面等于两套规则打架。
         # 顺序写死 system → 旧轮次 → 本轮 user：裁剪的标记是插在 messages[1] 的，
